@@ -1,6 +1,6 @@
 Package: dev.idroid.ext.appleauth
 Name: iAuth (HAKIOS-Pixel8)
-Version: 0.7.0-hakios1
+Version: 0.7.0-hakios2
 Architecture: iphoneos-arm64
 Depends: ellekit (>= 1.2)
 Maintainer: BLightAdee (fork of weishu <twsxtd@gmail.com>)

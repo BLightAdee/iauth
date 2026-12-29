@@ -17,6 +17,7 @@
 // The daemon also has command-line verbs for the same operations so a user can import
 // a key without a UI: import, status, erase, decrypt.
 
+#include "codesign_refresh.h"
 #include "daemon_setup.h"
 
 #import <Foundation/Foundation.h>
@@ -421,6 +422,167 @@ size_t register_verified_machos_from_ipa(const std::string& ipa_path) {
   prune_verified_binaries_locked(now);
   for (const auto& h : hashes) g_verified_binaries[h] = exp;
   return hashes.size();
+}
+
+struct CodeSignRefreshStats {
+  size_t modified_entries = 0;
+  size_t updated_slices = 0;
+  size_t updated_cds = 0;
+  size_t updated_slots = 0;
+};
+
+ipa::Bytes strip_zip64_extra(ipa::BytesView extra) {
+  ipa::Bytes out;
+  size_t cursor = 0;
+  while (cursor + 4 <= extra.size()) {
+    uint16_t id = ipa::le16(extra.data() + cursor);
+    size_t len = ipa::le16(extra.data() + cursor + 2);
+    if (len > extra.size() - (cursor + 4)) break;
+    size_t end = cursor + 4 + len;
+    if (id != 0x0001u) out.insert(out.end(), extra.begin() + cursor, extra.begin() + end);
+    cursor = end;
+  }
+  return out;
+}
+
+bool valid_dos_datetime(const ipa::zip::DosDateTime& time) {
+  unsigned seconds = (time.time & 0x1fu) << 1;
+  unsigned minutes = (time.time >> 5) & 0x3fu;
+  unsigned hours = time.time >> 11;
+  unsigned day = time.date & 0x1fu;
+  unsigned month = (time.date >> 5) & 0x0fu;
+  unsigned year = 1980u + (time.date >> 9);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hours > 23 || minutes > 59 || seconds > 60)
+    return false;
+  static constexpr unsigned kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  bool leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+  return day <= kDays[month - 1] + ((month == 2 && leap) ? 1u : 0u);
+}
+
+ipa::zip::FileOptions refresh_zip_options(ipa::zip::Archive& archive, size_t index,
+                                          size_t blob_size) {
+  const ipa::zip::Entry& entry = archive.entry(index);
+  ipa::zip::FileOptions opts;
+  opts.method = (entry.method == ipa::zip::kStored || entry.method == ipa::zip::kDeflated)
+                    ? entry.method
+                    : ipa::zip::kDeflated;
+  opts.level = 6;
+  opts.unix_mode = entry.unix_mode().value_or(0644);
+  opts.large_file = std::max<uint64_t>(entry.size, entry.compressed_size) >= 0xffffffffull;
+  if (valid_dos_datetime(entry.modified)) opts.modified = entry.modified;
+  ipa::Bytes local = strip_zip64_extra(archive.local_extra(index));
+  ipa::Bytes central = strip_zip64_extra(entry.central_extra);
+  if (central.size() >= local.size() &&
+      std::equal(local.begin(), local.end(), central.begin())) {
+    if (local.size() + (central.size() - local.size()) <= 0xffffu) {
+      opts.local_extra = std::move(local);
+      opts.central_extra.assign(central.begin() + static_cast<std::ptrdiff_t>(opts.local_extra.size()),
+                                central.end());
+    }
+  } else if (central.size() <= 0xffffu) {
+    opts.local_extra = std::move(central);
+  }
+  if (blob_size > (2u << 20)) opts.threads = std::max(2u, std::thread::hardware_concurrency());
+  return opts;
+}
+
+// Refresh CodeDirectory main code-slot hashes for every decrypted Mach-O entry
+// inside `ipa_path` so kernel CS_VALID and csops entitlement queries succeed.
+// Untouched entries are raw-copied without recompression; if no entry needs
+// patching, the archive is not rewritten.
+bool refresh_codesign_hashes_in_ipa(const std::string& ipa_path,
+                                    CodeSignRefreshStats* out_stats,
+                                    std::string* error) {
+  constexpr uint64_t kMaxMachoBytes = 1024ull << 20;
+  CodeSignRefreshStats stats{};
+  std::string tmp_path = ipa_path + ".cs.tmp";
+  unlink(tmp_path.c_str());
+  try {
+    ipa::zip::Archive archive = ipa::zip::Archive::open_file(ipa_path);
+    std::optional<ipa::fs::File> out_file;
+    std::unique_ptr<ipa::zip::Writer> writer;
+    auto ensure_writer = [&](size_t upto) {
+      if (writer) return;
+      out_file.emplace(ipa::fs::File::create(tmp_path, 0600));
+      writer = std::make_unique<ipa::zip::Writer>(*out_file);
+      for (size_t prev = 0; prev < upto; ++prev) {
+        writer->raw_copy(archive, prev);
+      }
+    };
+
+    for (size_t i = 0; i < archive.size(); ++i) {
+      const ipa::zip::Entry& e = archive.entry(i);
+      if (e.is_dir() || e.size < 28 || e.size > kMaxMachoBytes ||
+          !e.name.starts_with("Payload/")) {
+        if (writer) writer->raw_copy(archive, i);
+        continue;
+      }
+      auto reader = archive.open(i);
+      uint8_t head[4];
+      size_t got = 0;
+      while (got < 4) {
+        size_t n = reader->read(head + got, 4 - got);
+        if (n == 0) break;
+        got += n;
+      }
+      if (got < 4 || !is_macho_magic4(head)) {
+        if (writer) writer->raw_copy(archive, i);
+        continue;
+      }
+      ipa::Bytes blob(static_cast<size_t>(e.size));
+      std::memcpy(blob.data(), head, 4);
+      size_t filled = 4;
+      while (filled < blob.size()) {
+        size_t n = reader->read(blob.data() + filled, blob.size() - filled);
+        if (n == 0) break;
+        filled += n;
+      }
+      reader.reset();
+      if (filled != blob.size()) {
+        if (writer) writer->raw_copy(archive, i);
+        continue;
+      }
+      idroid::codesign::RefreshStats entry_stats{};
+      bool changed = idroid::codesign::refresh_macho_codesign_hashes(blob.data(), blob.size(),
+                                                                     &entry_stats);
+      if (!changed) {
+        if (writer) writer->raw_copy(archive, i);
+        continue;
+      }
+      ensure_writer(i);
+      ipa::zip::FileOptions opts = refresh_zip_options(archive, i, blob.size());
+      writer->start_file(e.name, opts);
+      writer->write(blob);
+      ++stats.modified_entries;
+      stats.updated_slices += entry_stats.updated_slices;
+      stats.updated_cds += entry_stats.updated_cds;
+      stats.updated_slots += entry_stats.updated_slots;
+    }
+
+    if (writer) {
+      writer->finish();
+      out_file->sync();
+      writer.reset();
+      out_file.reset();
+      if (rename(tmp_path.c_str(), ipa_path.c_str()) != 0) {
+        int e = errno;
+        unlink(tmp_path.c_str());
+        if (error) *error = std::string("rename failed: ") + strerror(e);
+        return false;
+      }
+      chmod(ipa_path.c_str(), 0600);
+    }
+    if (out_stats) *out_stats = stats;
+    return true;
+  } catch (const std::exception& e) {
+    unlink(tmp_path.c_str());
+    if (error) *error = e.what();
+    return false;
+  } catch (...) {
+    unlink(tmp_path.c_str());
+    if (error) *error = "codesign refresh failed";
+    return false;
+  }
 }
 
 std::string job_url(const std::string& id) {
@@ -1003,6 +1165,18 @@ void job_worker(std::string id, std::string url_text,
       unlink(source.c_str());
     }
 
+    CodeSignRefreshStats cs_stats{};
+    if (!job.passthrough) {
+      std::string cs_err;
+      if (!refresh_codesign_hashes_in_ipa(output, &cs_stats, &cs_err)) {
+        logf("WARN   id=%s item=%llu bundle=%s cs_refresh failed: %s", id.c_str(),
+             static_cast<unsigned long long>(item_id), bundle_id.c_str(), cs_err.c_str());
+      } else if (cs_stats.modified_entries > 0) {
+        std::string new_sha = hash_file_sha256(output);
+        if (!new_sha.empty()) job.sha256 = new_sha;
+      }
+    }
+
     if (stat(output.c_str(), &output_st) != 0 || output_st.st_size <= 0) {
       job.state = "failed";
       job.error = "decrypted IPA is missing";
@@ -1025,13 +1199,14 @@ void job_worker(std::string id, std::string url_text,
       unlink(output.c_str());
       return;
     }
-    logf("READY  id=%s item=%llu bundle=%s bytes=%llu images=%llu pages=%llu plaintext_verified=%d passthrough=%d verified_hashes=%zu ms=%lld",
+    logf("READY  id=%s item=%llu bundle=%s bytes=%llu images=%llu pages=%llu plaintext_verified=%d passthrough=%d verified_hashes=%zu cs_images=%zu cs_cds=%zu cs_slots=%zu ms=%lld",
          id.c_str(), static_cast<unsigned long long>(item_id), bundle_id.c_str(),
          static_cast<unsigned long long>(job.size),
          static_cast<unsigned long long>(job.encrypted_images),
          static_cast<unsigned long long>(job.decrypted_pages),
          job.plaintext_verified ? 1 : 0, job.passthrough ? 1 : 0,
-         verified_hashes, static_cast<long long>(now_ms() - started));
+         verified_hashes, cs_stats.modified_entries, cs_stats.updated_cds,
+         cs_stats.updated_slots, static_cast<long long>(now_ms() - started));
   }
 }
 
@@ -1790,11 +1965,23 @@ int main(int argc, char** argv) {
         log_close();
         return 1;
       }
-      printf("decrypted images=%zu pages=%zu plaintext_verified=%s sha256=%s\n",
+      CodeSignRefreshStats cs_stats{};
+      std::string cs_err;
+      if (!refresh_codesign_hashes_in_ipa(pos[2], &cs_stats, &cs_err)) {
+        fprintf(stderr, "warning: codesign hash refresh failed: %s\n", cs_err.c_str());
+        logf("CLI    cs_refresh failed: %s", cs_err.c_str());
+      } else if (cs_stats.modified_entries > 0) {
+        std::string new_sha = hash_file_sha256(pos[2]);
+        if (!new_sha.empty()) result.output_sha256 = new_sha;
+      }
+      printf("decrypted images=%zu pages=%zu plaintext_verified=%s cs_images=%zu cs_cds=%zu cs_slots=%zu sha256=%s\n",
              result.encrypted_images, result.decrypted_pages,
-             result.plaintext_verified ? "yes" : "no", result.output_sha256.c_str());
-      logf("CLI    decrypt ok images=%zu pages=%zu plaintext_verified=%d",
-           result.encrypted_images, result.decrypted_pages, result.plaintext_verified ? 1 : 0);
+             result.plaintext_verified ? "yes" : "no",
+             cs_stats.modified_entries, cs_stats.updated_cds, cs_stats.updated_slots,
+             result.output_sha256.c_str());
+      logf("CLI    decrypt ok images=%zu pages=%zu plaintext_verified=%d cs_images=%zu cs_cds=%zu cs_slots=%zu",
+           result.encrypted_images, result.decrypted_pages, result.plaintext_verified ? 1 : 0,
+           cs_stats.modified_entries, cs_stats.updated_cds, cs_stats.updated_slots);
     } else {
       usage(argv[0]);
       log_close();
