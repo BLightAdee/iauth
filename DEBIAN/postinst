@@ -1,0 +1,53 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+
+[ "${1:-configure}" = "configure" ] || exit 0
+# No-op on iDroid; iDroid's daemon loads LaunchDaemons itself.
+[ -d /hakios ] || exit 0
+
+PATH=/var/jb/usr/local/sbin:/var/jb/usr/local/bin:/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/sbin:/var/jb/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+JBROOT=/var/jb
+BOOT="$JBROOT/usr/libexec/hakios-iauth-boot.sh"
+PREP="$JBROOT/prep.sh"
+
+# Ensure prep.sh launches the iauth daemons on every boot.
+if [ -f "$PREP" ] && ! grep -q '^# BEGIN hakios-iauth$' "$PREP"; then
+  tmp="$(mktemp)"
+  awk -v boot="$BOOT" '
+    /^exit 0$/ && !done {
+      print "# BEGIN hakios-iauth"
+      print "[ -x " boot " ] && " boot " &"
+      print "# END hakios-iauth"
+      done = 1
+    }
+    { print }
+    END {
+      if (!done) {
+        print "# BEGIN hakios-iauth"
+        print "[ -x " boot " ] && " boot " &"
+        print "# END hakios-iauth"
+      }
+    }
+  ' "$PREP" > "$tmp" 2>/dev/null || {
+    # Fallback when awk is not installed in the minimal shell environment.
+    {
+      sed '/^exit 0$/d' "$PREP"
+      printf '\n# BEGIN hakios-iauth\n[ -x %s ] && %s &\n# END hakios-iauth\nexit 0\n' "$BOOT" "$BOOT"
+    } > "$tmp"
+  }
+  cat "$tmp" > "$PREP"
+  chmod 0755 "$PREP"
+  rm -f "$tmp"
+fi
+
+if [ -x "$BOOT" ]; then
+  "$BOOT" --reload || true
+fi
+
+if [ -x "$JBROOT/usr/bin/uicache" ] && [ -d "$JBROOT/Applications/AppleAuthImporter.app" ]; then
+  "$JBROOT/usr/bin/uicache" -p "$JBROOT/Applications/AppleAuthImporter.app" >/dev/null 2>&1 || true
+fi
+exit 0

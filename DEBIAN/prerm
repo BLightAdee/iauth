@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+
+case "${1:-remove}" in
+  remove|purge) ;;
+  *) exit 0 ;;
+esac
+
+[ -d /hakios ] || exit 0
+
+PATH=/var/jb/usr/local/sbin:/var/jb/usr/local/bin:/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/sbin:/var/jb/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+JBROOT=/var/jb
+LAUNCHCTL="$JBROOT/usr/bin/launchctl"
+PREP="$JBROOT/prep.sh"
+
+if [ -x "$LAUNCHCTL" ]; then
+  for label in dev.idroid.ext.anisetted dev.idroid.ext.nacd dev.idroid.ext.fairplayd; do
+    "$LAUNCHCTL" bootout "system/$label" >/dev/null 2>&1 || true
+  done
+fi
+
+if [ -f "$PREP" ] && grep -q '^# BEGIN hakios-iauth$' "$PREP"; then
+  tmp="$(mktemp)"
+  sed '/^# BEGIN hakios-iauth$/,/^# END hakios-iauth$/d' "$PREP" > "$tmp"
+  cat "$tmp" > "$PREP"
+  chmod 0755 "$PREP"
+  rm -f "$tmp"
+fi
+
+if [ "$1" = "remove" ] && [ -x "$JBROOT/usr/bin/uicache" ] && [ -d "$JBROOT/Applications/AppleAuthImporter.app" ]; then
+  "$JBROOT/usr/bin/uicache" -u "$JBROOT/Applications/AppleAuthImporter.app" >/dev/null 2>&1 || true
+fi
+exit 0

@@ -32,6 +32,7 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <vector>
@@ -176,6 +177,25 @@ typedef id (*objc_init1_fn_t)(__attribute__((ns_consumed)) id, SEL, id) __attrib
 
 // --- Plain POSIX HTTP client to 127.0.0.1:<port> ---
 
+static int raw_connect(int fd, const struct sockaddr* addr, socklen_t len) {
+  // On HAKIOS-Pixel8, libhakios-store.dylib (injected into accountsd and jetpackassetd)
+  // interposes connect() via __DATA,__interpose and its dlsym(RTLD_NEXT, "connect")
+  // resolves back to itself, causing a 100% CPU loop on local daemon sockets.
+  static int use_syscall = -1;
+  if (use_syscall < 0) {
+    use_syscall = (access("/hakios", F_OK) == 0 &&
+                   (g_is_accountsd || strcmp(g_proc, "jetpackassetd") == 0))
+        ? 1 : 0;
+  }
+  if (use_syscall) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return static_cast<int>(syscall(SYS_connect, fd, addr, static_cast<int>(len)));
+#pragma clang diagnostic pop
+  }
+  return connect(fd, addr, len);
+}
+
 bool local_http_port(uint16_t port, const char* method, const char* path,
                      const char* content_type, const void* body, size_t body_len,
                      int* status_out, std::vector<uint8_t>& resp_out) {
@@ -192,7 +212,7 @@ bool local_http_port(uint16_t port, const char* method, const char* path,
   sin.sin_family = AF_INET;
   sin.sin_port = htons(port);
   sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (connect(fd, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin)) != 0) {
+  if (raw_connect(fd, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin)) != 0) {
     close(fd);
     return false;
   }
@@ -2154,16 +2174,19 @@ static AuthNativeMode read_auth_native_mode() {
   char buf[32] = "";
   static const char* const path = idroid_jbpath("/var/db/idroid-auth/auth_native_mode.txt");
   int fd = open(path, O_RDONLY);
-  if (fd < 0) return AuthNativeMode::kMacFast;  // default: /auth/v1/native/fast + macOS dt:1 UA (matches SAP-200)
+  // Default to /auth/v1/native/fast with the native iOS User-Agent so store auth matches
+  // the native iPhone ADI (ProfilePlatform::iphone, apple-auth v0.1.6); mac-fast caused
+  // HTTP 429/503 and withheld passwordToken on iOS 26.6.2.
+  if (fd < 0) return AuthNativeMode::kFast;
   ssize_t n = read(fd, buf, sizeof(buf) - 1);
   close(fd);
-  if (n <= 0) return AuthNativeMode::kMacFast;
+  if (n <= 0) return AuthNativeMode::kFast;
   buf[n] = '\0';
   buf[strcspn(buf, "\r\n \t")] = '\0';
   if (strcasecmp(buf, "off") == 0) return AuthNativeMode::kOff;
-  if (strcasecmp(buf, "fast") == 0) return AuthNativeMode::kFast;
+  if (strcasecmp(buf, "mac-fast") == 0) return AuthNativeMode::kMacFast;
   if (strcasecmp(buf, "itunes-ua") == 0) return AuthNativeMode::kItunesUa;
-  return AuthNativeMode::kMacFast;
+  return AuthNativeMode::kFast;
 }
 
 static NSString* join_key_names(NSDictionary* d) {
@@ -2205,9 +2228,11 @@ static id rewrite_store_request(id req) {
   //    dp=0 (plaintext universal iOS IPA from iosapps.itunes.apple.com) + sinfs=1!
   if (g_is_appstored &&
       ([host.lowercaseString isEqualToString:@"buy.itunes.apple.com"] ||
+       [host.lowercaseString isEqualToString:@"buylite.itunes.apple.com"] ||
        [host.lowercaseString hasSuffix:@"-buy.itunes.apple.com"]) &&
       ([path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
-       [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"])) {
+       [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"] ||
+       [path isEqualToString:@"/buy/v1/confirmBuy"])) {
     NSMutableURLRequest* mreq = [urlReq mutableCopy];
     if (!mreq) return req;
     [mreq setValue:kMacStoreUA forHTTPHeaderField:@"User-Agent"];
@@ -2452,7 +2477,9 @@ static bool is_sign_in_required_buy_response(NSDictionary* pd) {
                 : ([pd[@"items"] isKindOfClass:[NSArray class]] ? pd[@"items"] : nil);
   if (list.count > 0) return false;
   id ft = pd[@"failureType"];
-  return [ft respondsToSelector:@selector(integerValue)] && [ft integerValue] == 2072;
+  if (![ft respondsToSelector:@selector(integerValue)]) return false;
+  long code = [ft integerValue];
+  return code == 2072 || code == 2071;
 }
 
 static bool str_contains_any_ci(NSString* s, NSArray<NSString*>* needles) {
@@ -2755,9 +2782,9 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
 
     // Route buyProduct through idroid-anisetted's Apple Configurator channel when:
     //   (a) MZBuy under MacAppStore (dt:1) rejects an iOS-only app as "App Not Compatible", OR
-    //   (b) MZBuy returns fail=2072 ("Sign-In Required") on a free/redownload purchase AND a
-    //       Configurator session is already authenticated (avoids Apple's HTTP 429 on rapid
-    //       /auth/v1/native/fast re-auth and directly acquires iOS-only apps in one shot).
+    //   (b) buyProduct / confirmBuy returns fail=2071/2072 ("BadPasswordToken" / "Sign-In
+    //       Required") on a free/redownload purchase AND a Configurator session is already
+    //       authenticated (avoids HTTP 429/re-auth loops and acquires iOS-only apps in one shot).
     if (g_is_appstored && dd_is_buy_path(path) &&
         [decodedObj isKindOfClass:[NSDictionary class]]) {
       NSDictionary* decDict = (NSDictionary*)decodedObj;
@@ -2775,7 +2802,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
         dd_extract_buy_context_from_task(task, &itemId, &evid, &dsid, &buyHost, &sf, &xtok,
                                          &cookieRaw, &isFreeOrRdl);
         if (itemId > 0 && (isIncompat || isFreeOrRdl)) {
-          const char* reasonTag = isIncompat ? "incompatible" : "signin-2072-free";
+          const char* reasonTag = isIncompat ? "incompatible" : "signin-auth-free";
           bool savedOnly = isSignInReq;
           bool autoPurch = isFreeOrRdl;
           logf("PurchaseProtoResp %s item=%llu evid=%llu dsid=%llu free=%d host=%s -> Configurator fallback",
@@ -3097,13 +3124,15 @@ static void dd_set_hdr_ci_if_missing(NSMutableDictionary<NSString*, NSString*>* 
 
 static bool dd_is_buy_path(NSString* path) {
   return [path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
-         [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"];
+         [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"] ||
+         [path isEqualToString:@"/buy/v1/confirmBuy"];
 }
 
 static bool dd_is_buy_host(NSString* host) {
   if (!host.length) return false;
   NSString* low = host.lowercaseString;
   return [low isEqualToString:@"buy.itunes.apple.com"] ||
+         [low isEqualToString:@"buylite.itunes.apple.com"] ||
          ([low hasSuffix:@"-buy.itunes.apple.com"] && [low hasPrefix:@"p"]);
 }
 

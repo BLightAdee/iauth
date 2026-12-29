@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Fetch and verify pinned third-party dependency sources under deps/:
-#   - apple-auth/apple-auth (v0.1.3, MIT) + patches/apple-auth-per-dsid.patch
+#   - apple-auth/apple-auth (v0.1.6, MIT) + patches/apple-auth-per-dsid.patch
 #   - WindySha/iOSStore (MIT; core/emu/assets/sap subset)
 #   - unicorn-engine/unicorn (v2.1.1, GPL-2.0-or-later)
 #   - Mbed-TLS/mbedtls (v3.6.2, Apache-2.0)
@@ -12,7 +12,7 @@ DEPS="$DIR/deps"
 mkdir -p "$DEPS"
 
 APPLE_AUTH_URL="https://github.com/apple-auth/apple-auth.git"
-APPLE_AUTH_SHA="98c862f7bebc8283a9b87f1578e703f0765dc81d"
+APPLE_AUTH_SHA="e8d4002c6eb51944d5aa05b0f45d035205939e0b"
 
 IOSSTORE_URL="https://github.com/WindySha/iOSStore.git"
 IOSSTORE_SHA="9883225cbacb7af257477d009eaa2ef1dda2abba"

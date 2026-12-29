@@ -84,7 +84,7 @@ How the App Store path uses it: `AuthCompat.dylib`'s `AppInstallDownloadTask` ho
 | `<jbroot>/var/db/idroid-auth/md_<dsid>.bin` | Provisioned per-DSID Store V1 MD profile(s). |
 | `<jbroot>/var/db/idroid-auth/configurator_session.json` | Persisted Apple Configurator session (`0600`, stores `dsid`, `password_token`, `pod`, `storefront`, `cookies`, bound to `store_guid`; never stores password). |
 | `<jbroot>/var/db/idroid-auth/storefront.txt` | Optional storefront override when signed out (default: `143465-19,29`). |
-| `<jbroot>/var/db/idroid-auth/auth_native_mode.txt` | Optional `/auth/v1/native` rewrite mode override: `mac-fast` (default), `fast`, `itunes-ua`, or `off`. |
+| `<jbroot>/var/db/idroid-auth/auth_native_mode.txt` | Optional `/auth/v1/native` rewrite mode override: `fast` (default: `/auth/v1/native/fast` with native iOS UA matching `ProfilePlatform::iphone`), `mac-fast`, `itunes-ua`, or `off`. |
 | `<jbroot>/var/db/idroid-auth/AppleAccount_26A434` | On-demand extracted & SHA-256-verified macOS 27.0.1 (`26A434`) `AppleAccount` Mach-O (`4,771,992 B`, never bundled in `.deb`). |
 | `<jbroot>/var/db/idroid-auth/fairplay/authorization.fpauth` | User-imported portable FairPlay authorization (`0600`, directory `0700`). Account-level secret, never bundled or logged. |
 | `<jbroot>/var/db/idroid-auth/fairplay/credentials/*.bin` | User-imported 16-byte iPhone credentials (`0600`, named by SHA-256 prefix, never by the key). |

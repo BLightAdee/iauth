@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- macOS with Xcode iOS SDK (`xcrun --sdk iphoneos --show-sdk-path`, targeting `iOS 27.0+`)
+- macOS with Xcode iOS SDK (`xcrun --sdk iphoneos --show-sdk-path`, targeting `iOS 26.0+`)
 - `cmake`, `git`, `curl`, `python3` (optional: `ninja` for faster Unicorn builds)
 - `adb` (only required for deploying to a connected Android device with `./deploy.sh`)
 
@@ -12,7 +12,7 @@ Third-party sources are fetched and verified automatically by `./fetch_deps.sh` 
 
 | Dependency | Pinned Ref / Verification | License | Notes |
 | --- | --- | --- | --- |
-| `apple-auth/apple-auth` | `v0.1.3` (`98c862f7bebc...`) | MIT | Patched with `patches/apple-auth-per-dsid.patch` for per-DSID Store V1 (`X-Apple-MD`). |
+| `apple-auth/apple-auth` | `v0.1.6` (`e8d4002c6eb5...`) | MIT | Patched with `patches/apple-auth-per-dsid.patch` for per-DSID Store V1 (`X-Apple-MD`); uses native iPhone ADI (`ProfilePlatform::iphone`). |
 | `WindySha/iOSStore` | `9883225cbacb...` | MIT | `core`/`emu`/`assets`/`sap` subset used by `idroid-nacd`; `fairplay`/`current` offline-decrypt subset used by `idroid-fairplayd`. |
 | `unicorn-engine/unicorn` | `v2.1.1` (`d568885d64c8...`) | GPL-2.0-or-later | Built for `aarch64` target only. |
 | `Mbed-TLS/mbedtls` | `3.6.2` (SHA-256 verified) | Apache-2.0 | Crypto + X.509 static libraries. |
@@ -21,10 +21,10 @@ Third-party sources are fetched and verified automatically by `./fetch_deps.sh` 
 
 `./build_deps.sh` caches static libraries under `build/deps/lib/`:
 
-- **`arm64e`** (`-arch arm64e -miphoneos-version-min=27.0`):
+- **`arm64e`** (`-arch arm64e -miphoneos-version-min=$IOS_MIN_VER`, default `26.0` on SDK 26+):
   - `libmbedcrypto.a`, `libmbedx509.a`
   - `libapple_auth.a`
-- **Pure `arm64` non-PAC** (`-target arm64-apple-ios27.0`):
+- **Pure `arm64` non-PAC** (`-target arm64-apple-ios$IOS_MIN_VER`):
   - `libunicorn_arm64.a`: Patched in a temporary build directory to disable `USE_MAP_JIT`, shrink `DEFAULT_CODE_GEN_BUFFER_SIZE_1` to `32 MiB`, allocate `PROT_READ | PROT_WRITE`, and toggle `mprotect(RW <-> RX)` for strict W^X on iOS `arm64`. Verified with `lipo -info` to ensure no `arm64e` slice.
   - `libipa_nac_ios.a`: Compiled from the `iOSStore` `core`, `emu`, `assets`, and `sap` sources.
   - `libipa_fairplay_ios.a`: Compiled from the `iOSStore` `fairplay/*` (including `current/*`) and `core/plist.cpp` sources. It links with the `libipa_nac_ios.a` core objects in `idroid-fairplayd`; its host test suite is iOSStore's `tests/fairplay` (public vectors + synthetic encrypted IPA).
@@ -70,6 +70,22 @@ ANDROID_SERIAL=<device-serial> ./deploy.sh --no-launch
 ElleKit has to be installed already, because `dpkg` does not download dependencies. Up to iDroid `0.12.0` the switch was `--sileo`; the script checks which one the kernel has.
 
 Alternatively, copy the `.deb` into the device and install it through Irisin or `dpkg -i` inside booted iOS, then reboot iDroid.
+
+## Building & Deploying for HAKIOS-Pixel8 (iOS 26.6.2)
+
+This fork also targets **HAKIOS-Pixel8** (`iPhone16,1`, iOS `26.6.2` / `23G90`, rootless `/var/jb`, `ellekit >= 1.2`). Because HAKIOS-Pixel8 strips PAC on `arm64e` binaries using its `pacstrip` tool and does not auto-load `/var/jb/Library/LaunchDaemons/*.plist` at boot:
+
+- Build with `PACSTRIP=/path/to/pacstrip` (compiled from `HAKIOS-Pixel8/hakios/arch/arm64/tools/pacstrip.c`) to strip PAC on `idroid-anisetted`, `AuthCompat.dylib`, `idroid-auth-selftest`, and `AppleAuthImporter` (leaving `idroid-nacd` and `idroid-fairplayd` pure `arm64` non-PAC).
+- `pkg/var/jb/usr/libexec/hakios-iauth-boot.sh` is installed in the `iphoneos-arm64` rootless `.deb` only, wired into `/var/jb/prep.sh` by `DEBIAN/postinst` (and removed by `DEBIAN/prerm`), to bootstrap all three LaunchDaemons and refresh `tweakset` on every boot.
+- `pkg/var/jb/usr/lib/TweakInject/AuthCompat.plist` sets `Mode = Any` under `Filter` (required by `libhakios-tweaks.dylib` when both `Bundles` and `Executables` are specified).
+- `src/auth_compat.mm` uses `syscall(SYS_connect, ...)` inside `accountsd` and `jetpackassetd` when `/hakios` exists, bypassing `libhakios-store.dylib`'s `__DATA,__interpose` `connect()` loop on local daemon sockets.
+- `deploy-hakios.sh` builds/uploads and installs the `iphoneos-arm64` `.deb` over SSH:
+
+```sh
+PACSTRIP=/path/to/pacstrip HAKIOS_HOST=<pixel8-ip> ./deploy-hakios.sh --build --restart-daemons
+```
+
+Verified end-to-end on Pixel 8 (`iPhone16,1`, iOS `26.6.2` / `23G90`, `0.7.0-hakios1`): GSA sign-in + 2FA + iCloud merge, Settings signed-in state, reboot persistence via `/var/jb/prep.sh`, App Store sign-in (`auth_native_mode=fast`), `buylite.itunes.apple.com/buy/v1/confirmBuy` `fail=2071` Configurator fallback, and offline FairPlay decryption + launch of `com.openai.chat` (`20` encrypted images, `61,776` pages, `plaintext_verified=1`, `cryptid=0`).
 
 ## Automated Release & APT Repository Publishing (GitHub Actions)
 

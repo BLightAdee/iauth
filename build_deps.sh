@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Cross-compile MbedTLS 3.6.2 (arm64e), apple-auth v0.1.3 (arm64e),
+# Cross-compile MbedTLS 3.6.2 (arm64e), apple-auth v0.1.6 (arm64e),
 # Unicorn 2.1.1 ARM64 (arm64 non-PAC strict W^X), and iOSStore NAC + FairPlay
 # subsets (arm64) for iOS.
 set -eu
@@ -12,8 +12,8 @@ SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
 SDK_MAJOR="${SDK_VER%%.*}"
 if [ -z "${IOS_MIN_VER:-}" ]; then
-  if [ "$SDK_MAJOR" -ge 27 ] 2>/dev/null; then
-    IOS_MIN_VER="27.0"
+  if [ "$SDK_MAJOR" -ge 26 ] 2>/dev/null; then
+    IOS_MIN_VER="26.0"
   else
     IOS_MIN_VER="${SDK_MAJOR}.0"
   fi
@@ -79,9 +79,9 @@ if [ ! -f "$BUILD/lib/libmbedcrypto.a" ] || [ ! -f "$BUILD/lib/libmbedx509.a" ];
   echo "Built libmbedcrypto.a and libmbedx509.a"
 fi
 
-# 3. Build apple-auth v0.1.3 core + sap + store
+# 3. Build apple-auth v0.1.6 core + sap + store
 if [ ! -f "$BUILD/lib/libapple_auth.a" ]; then
-  echo "==> Building apple-auth v0.1.3 (arm64e iOS)..."
+  echo "==> Building apple-auth v0.1.6 (arm64e iOS)..."
   AA="$DEPS/apple-auth"
   MBED="$DEPS/mbedtls-3.6.2"
   CXXFLAGS="-arch arm64e -miphoneos-version-min=$IOS_MIN_VER -isysroot $SDK -std=c++20 -O2 -fPIC -DAPPLE_AUTH_STATIC_DEFINE -I$BUILD/include -I$AA/include -I$AA/src -I$MBED/include"
@@ -90,6 +90,7 @@ if [ ! -f "$BUILD/lib/libapple_auth.a" ]; then
     src/adi/android.cpp
     src/adi/core.cpp
     src/adi/file_key/mutation.cpp
+    src/adi/ios.cpp
     src/adi/key_derivation.cpp
     src/adi/mac.cpp
     src/adi/otp.cpp

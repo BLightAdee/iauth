@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Out-of-tree local Anisette (GSA + Store AMD) / KBSYNC / SAP-200 Mescal daemon
-// for the iDroid package. Links MIT-licensed apple-auth/apple-auth v0.1.3 +
+// for the iDroid / HAKIOS package. Links MIT-licensed apple-auth/apple-auth v0.1.6 +
 // MbedTLS 3.6.2 and uses native NSURLSession for HTTPS transport to Apple.
 
 #include "daemon_setup.h"
@@ -32,6 +32,7 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -65,10 +66,35 @@ constexpr long kLogMaxBytes = 512 * 1024;
 constexpr const char* kProfileFilename = "adi.pb";
 constexpr int kIdentitySchemaVersion = 2;
 
-constexpr const char* kClientInfoGsa =
-    "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+constexpr const char* kDefaultGsaClientInfo =
+    "<iPhone16,1> <iPhone OS;26.6.2;23G90> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
 constexpr const char* kProvUserAgent =
-    "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0";
+    "akd/1.0 CFNetwork/3826.500.131 Darwin/25.6.0";
+// Apple now rejects apple-auth's legacy Mac ADI (platform 1) on GSA fetchAuthMode with
+// HTTP 433 (-29004). Native iOS ADI (platform 3, apple-auth v0.1.6) matches the guest OS.
+constexpr apple_auth::ProfilePlatform kGsaPlatform = apple_auth::ProfilePlatform::iphone;
+
+// Match the running guest iPhone model/OS/build in GSA X-MMe-Client-Info so both
+// HAKIOS-Pixel8 (iPhone16,1 / 26.6.2 / 23G90) and iDroid (iPhone14,7 / 27.2.1 / 24B156)
+// present consistent native iPhone metadata alongside ProfilePlatform::iphone.
+std::string gsa_client_info() {
+  static const std::string cached = []() -> std::string {
+    char model[64] = "";
+    size_t mlen = sizeof(model) - 1;
+    if (sysctlbyname("hw.machine", model, &mlen, nullptr, 0) != 0) model[0] = '\0';
+    model[sizeof(model) - 1] = '\0';
+    NSDictionary* sv = [NSDictionary dictionaryWithContentsOfFile:
+        @"/System/Library/CoreServices/SystemVersion.plist"];
+    NSString* ver = [sv[@"ProductVersion"] isKindOfClass:[NSString class]] ? sv[@"ProductVersion"] : nil;
+    NSString* bld = [sv[@"ProductBuildVersion"] isKindOfClass:[NSString class]] ? sv[@"ProductBuildVersion"] : nil;
+    if (strncmp(model, "iPhone", 6) == 0 && ver.length > 0 && bld.length > 0) {
+      return std::string("<") + model + "> <iPhone OS;" + ver.UTF8String + ";" + bld.UTF8String +
+             "> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+    }
+    return kDefaultGsaClientInfo;
+  }();
+  return cached;
+}
 constexpr const char* kStoreProvUserAgent =
     "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6";
 constexpr const char* kStoreFinishUrl =
@@ -550,19 +576,21 @@ class AuthState {
     std::string ctime = utc_iso8601(now);
     std::string rinfo = routing_info_.empty() ? kDefaultRinfo : routing_info_;
     uint64_t rinfo_num = strtoull(rinfo.c_str(), nullptr, 10);
+    std::string gsa_lu = gsa_local_user_locked();
+    std::string gsa_ci = gsa_client_info();
 
     return @{
       @"ok": @YES,
       @"X-Apple-I-MD": [NSString stringWithUTF8String:otp.c_str()],
       @"X-Apple-I-MD-M": [NSString stringWithUTF8String:mid.c_str()],
       @"X-Apple-I-MD-RINFO": [NSString stringWithUTF8String:rinfo.c_str()],
-      @"X-Apple-I-MD-LU": [NSString stringWithUTF8String:local_user_hash_.c_str()],
+      @"X-Apple-I-MD-LU": [NSString stringWithUTF8String:gsa_lu.c_str()],
       @"X-Apple-I-SRL-NO": [NSString stringWithUTF8String:serial_number_.c_str()],
       @"X-Apple-I-Client-Time": [NSString stringWithUTF8String:ctime.c_str()],
       @"X-Apple-I-TimeZone": @"UTC",
       @"X-Apple-Locale": @"en_US",
       // Dedicated GSA-only identity fields so non-GSA callers (AppStore/appstored) keep native iOS headers
-      @"X-Idroid-GSA-Client-Info": [NSString stringWithUTF8String:kClientInfoGsa],
+      @"X-Idroid-GSA-Client-Info": [NSString stringWithUTF8String:gsa_ci.c_str()],
       @"X-Idroid-GSA-Device-Id": [NSString stringWithUTF8String:device_id_.c_str()],
       @"mid": [NSString stringWithUTF8String:mid.c_str()],
       @"otp": [NSString stringWithUTF8String:otp.c_str()],
@@ -1672,14 +1700,28 @@ class AuthState {
     if (d) write_file_atomic(identity_path(), d.bytes, d.length);
   }
 
+  // Per apple-auth v0.1.6: Mac and iPhone encode X-Apple-I-MD-LU as Base64(device_id).
+  std::string gsa_local_user_locked() const {
+    return apple_auth::base64(apple_auth::ByteView(
+        reinterpret_cast<const uint8_t*>(device_id_.data()), device_id_.size()));
+  }
+
   void load_profiles_locked() {
     std::vector<uint8_t> raw;
     if (read_file_bytes(gsa_profile_path(), raw) && !routing_info_.empty()) {
       try {
         auto p = apple_auth::Profile::import_file(
             apple_auth::ByteView(raw.data(), raw.size()), hw_, kProfileFilename);
-        gsa_profile_ = std::make_unique<apple_auth::Profile>(std::move(p));
-        logf("INIT   loaded saved GSA ADI profile (%zu bytes)", raw.size());
+        if (p.platform() != kGsaPlatform) {
+          logf("INIT   saved GSA profile platform=%u != %u; clearing to re-provision",
+               static_cast<unsigned>(p.platform()), static_cast<unsigned>(kGsaPlatform));
+          unlink(gsa_profile_path().c_str());
+          gsa_profile_.reset();
+        } else {
+          gsa_profile_ = std::make_unique<apple_auth::Profile>(std::move(p));
+          logf("INIT   loaded saved GSA ADI profile (%zu bytes, platform=%u)",
+               raw.size(), static_cast<unsigned>(kGsaPlatform));
+        }
       } catch (const std::exception& e) {
         logf("WARN   saved GSA profile invalid (%s); will re-provision", e.what());
         gsa_profile_.reset();
@@ -1702,16 +1744,19 @@ class AuthState {
   NSDictionary<NSString*, NSString*>* gsa_headers_locked() const {
     time_t now = time(nullptr);
     std::string ctime = utc_iso8601(now);
+    std::string gsa_lu = gsa_local_user_locked();
+    std::string gsa_ci = gsa_client_info();
     return @{
       @"User-Agent": [NSString stringWithUTF8String:kProvUserAgent],
-      @"Content-Type": @"application/x-www-form-urlencoded",
+      @"Content-Type": @"text/x-xml-plist",
       @"X-Mme-Device-Id": [NSString stringWithUTF8String:device_id_.c_str()],
-      @"X-Apple-I-MD-LU": [NSString stringWithUTF8String:local_user_hash_.c_str()],
-      @"X-MMe-Client-Info": [NSString stringWithUTF8String:kClientInfoGsa],
-      @"X-Apple-Client-App-Name": @"Setup",
+      @"X-Apple-I-MD-LU": [NSString stringWithUTF8String:gsa_lu.c_str()],
+      @"X-MMe-Client-Info": [NSString stringWithUTF8String:gsa_ci.c_str()],
+      @"X-Apple-Client-App-Name": @"akd",
       @"X-Apple-I-Client-Time": [NSString stringWithUTF8String:ctime.c_str()],
       @"X-Apple-I-TimeZone": @"UTC",
       @"X-Apple-Locale": @"en_US",
+      @"X-Apple-I-Locale": @"en_US",
     };
   }
 
@@ -1776,7 +1821,7 @@ class AuthState {
     try {
       ps = std::make_unique<apple_auth::ProvisioningSession>(
           apple_auth::ByteView(static_cast<const uint8_t*>(spim.bytes), spim.length),
-          hw_, static_cast<uint32_t>(time(nullptr)), apple_auth::ProfilePlatform::mac);
+          hw_, static_cast<uint32_t>(time(nullptr)), kGsaPlatform);
       cpim_b64 = apple_auth::base64(ps->request());
     } catch (const std::exception& e) {
       std::string msg = std::string("ProvisioningSession init failed: ") + e.what();

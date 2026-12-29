@@ -7,12 +7,22 @@ SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
 SDK_MAJOR="${SDK_VER%%.*}"
 if [ -z "${IOS_MIN_VER:-}" ]; then
-  if [ "$SDK_MAJOR" -ge 27 ] 2>/dev/null; then
-    IOS_MIN_VER="27.0"
+  if [ "$SDK_MAJOR" -ge 26 ] 2>/dev/null; then
+    IOS_MIN_VER="26.0"
   else
     IOS_MIN_VER="${SDK_MAJOR}.0"
   fi
 fi
+# Optional HAKIOS pacstrip binary for arm64e outputs (rewrites PAC instructions
+# so non-PAC kernels such as HAKIOS-Pixel8 do not trap into a64emu).
+maybe_pacstrip() {
+  target="$1"
+  if [ -n "${PACSTRIP:-}" ] && [ -x "$PACSTRIP" ]; then
+    echo "    pacstrip: $(basename "$target")"
+    "$PACSTRIP" macho "$target" "$target.strip" > /dev/null
+    mv "$target.strip" "$target"
+  fi
+}
 VERSION="$(sed -n 's/^Version:[[:space:]]*//p' "$DIR/DEBIAN/control" | head -n1)"
 if [ -z "$VERSION" ]; then
   echo "error: failed to read Version from $DIR/DEBIAN/control" >&2
@@ -43,6 +53,7 @@ xcrun -sdk iphoneos clang++ \
   "$DIR/build/deps/lib/libmbedx509.a" \
   "$DIR/build/deps/lib/libmbedcrypto.a" \
   -o "$PAYLOAD/usr/libexec/idroid-anisetted"
+maybe_pacstrip "$PAYLOAD/usr/libexec/idroid-anisetted"
 codesign -f -s - "$PAYLOAD/usr/libexec/idroid-anisetted"
 
 echo "==> Compiling idroid-nacd (v$VERSION, arm64 non-PAC ios$IOS_MIN_VER for Unicorn ARM64 W^X JIT)..."
@@ -82,6 +93,7 @@ xcrun -sdk iphoneos clang++ \
   "$DIR/src/auth_compat.mm" \
   "$DIR/src/function_hooks.mm" \
   -o "$PAYLOAD/usr/lib/TweakInject/AuthCompat.dylib"
+maybe_pacstrip "$PAYLOAD/usr/lib/TweakInject/AuthCompat.dylib"
 codesign -f -s - "$PAYLOAD/usr/lib/TweakInject/AuthCompat.dylib"
 
 echo "==> Compiling idroid-auth-selftest..."
@@ -91,6 +103,7 @@ xcrun -sdk iphoneos clang \
   -framework Foundation \
   "$DIR/src/selftest.m" \
   -o "$PAYLOAD/usr/libexec/idroid-auth-selftest"
+maybe_pacstrip "$PAYLOAD/usr/libexec/idroid-auth-selftest"
 codesign -f -s - --entitlements "$DIR/selftest.entitlements" "$PAYLOAD/usr/libexec/idroid-auth-selftest"
 
 # Copy LaunchDaemon + TweakInject filter plist
@@ -106,8 +119,10 @@ xcrun -sdk iphoneos clang \
   -o "$APP/AppleAuthImporter"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Info.plist"
 plutil -replace CFBundleVersion -string "$VERSION" "$APP/Info.plist"
+plutil -replace LSMinimumSystemVersion -string "$IOS_MIN_VER" "$APP/Info.plist"
 chmod 0755 "$APP/AppleAuthImporter"
 find "$APP" -type f -name '*.png' -exec chmod 0644 {} +
+maybe_pacstrip "$APP/AppleAuthImporter"
 codesign -f -s - "$APP"
 find "$PAYLOAD" -type d -exec chmod 0755 {} +
 find "$PAYLOAD/Library" -type f -exec chmod 0644 {} +
@@ -117,6 +132,7 @@ chmod 0755 \
   "$PAYLOAD/usr/libexec/idroid-nacd" \
   "$PAYLOAD/usr/libexec/idroid-fairplayd" \
   "$PAYLOAD/usr/libexec/idroid-auth-selftest" \
+  "$PAYLOAD/usr/libexec/hakios-iauth-boot.sh" \
   "$PAYLOAD/usr/lib/TweakInject/AuthCompat.dylib"
 
 plutil -lint \
@@ -146,6 +162,16 @@ pack_deb() {
 
   sed "s/^Architecture:.*/Architecture: $arch/" "$DIR/DEBIAN/control" > "$work/control/control"
   chmod 0644 "$work/control/control"
+  if [ "$arch" = "iphoneos-arm64" ]; then
+    for script in postinst prerm; do
+      if [ -f "$DIR/DEBIAN/$script" ]; then
+        cp "$DIR/DEBIAN/$script" "$work/control/$script"
+        chmod 0755 "$work/control/$script"
+      fi
+    done
+  else
+    rm -f "$work/stage$root/usr/libexec/hakios-iauth-boot.sh"
+  fi
 
   COPYFILE_DISABLE=1 tar --format=ustar --no-xattrs --uid=0 --gid=0 --uname=root --gname=wheel \
     -czf "$work/control.tar.gz" -C "$work/control" .
