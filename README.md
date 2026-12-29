@@ -1,8 +1,24 @@
-# Apple Account, iCloud & App Store Compatibility for iDroid
+# iAuth — Apple Account, iCloud & App Store Compatibility (HAKIOS-Pixel8 & iDroid)
 
-`dev.idroid.ext.appleauth` is an add-on `.deb` package for **iDroid** (`iOS 27.2.1` on arm64 Android) that enables standalone Apple Account, iCloud, and App Store support directly on device—with no tethered Mac required.
+Fork of [`tiann/iauth`](https://github.com/tiann/iauth) adapted for **HAKIOS-Pixel8** (`iPhone16,1`, `iOS 26.6.2` / `23G90`, rootless `/var/jb`) while preserving compatibility with **iDroid** (`iOS 27.2.1` on arm64 Android).
 
-**Step-by-step guides and troubleshooting:** [iauth.cc](https://iauth.cc/) · [中文教程](https://iauth.cc/zh/)
+`dev.idroid.ext.appleauth` is an add-on `.deb` package providing standalone Apple Account, iCloud (with 2FA), and App Store support directly on device—with no tethered Mac required.
+
+**Upstream guides and troubleshooting (iDroid):** [iauth.cc](https://iauth.cc/) · [中文教程](https://iauth.cc/zh/)
+
+---
+
+## HAKIOS-Pixel8 Fork Changes
+
+In addition to upstream iAuth features below, this fork adds:
+
+- **iOS 26.0+ & `pacstrip` Build Support**: Defaults `IOS_MIN_VER` to `26.0` on SDK 26+ and supports optional `PACSTRIP` rewriting on `arm64e` outputs for non-PAC kernels (while keeping `idroid-nacd` and `idroid-fairplayd` pure `arm64`).
+- **Native iPhone ADI & Dynamic Client Info**: Upgrades `apple-auth` to `v0.1.6` with `ProfilePlatform::iphone` and dynamic `hw.machine` / `SystemVersion` reporting.
+- **HAKIOS Boot Persistence**: Installs `hakios-iauth-boot.sh` in the rootless `iphoneos-arm64` package and wires it into `/var/jb/prep.sh` via `DEBIAN/postinst` / `DEBIAN/prerm` so all three LaunchDaemons start and `tweakset` refreshes on every boot.
+- **HAKIOS Hook Compatibility**: Sets `Mode = Any` in `AuthCompat.plist` for `libhakios-tweaks.dylib` and uses `syscall(SYS_connect, ...)` in `accountsd` / `jetpackassetd` to bypass `libhakios-store.dylib`'s `connect()` interposition loop.
+- **App Store Sign-In & Configurator Fallback**: Defaults `auth_native_mode` to `fast` (iOS UA on `/auth/v1/native/fast`) and adds `buylite.itunes.apple.com/buy/v1/confirmBuy` + `fail=2071` Configurator fallback handling.
+- **Persistent Storage for Decrypted Apps (`v0.7.0-hakios2`)**: After offline FairPlay decryption, `idroid-fairplayd` refreshes mismatched main `CodeDirectory` code-slot hashes in place (`src/codesign_refresh.h`) while keeping file size, `flags`, `TeamID`, special slots, XML/DER entitlements, requirements, pre-encryption table, and CMS blob intact. Verified on Pixel 8 (YouTube Music) with `CS_VALID=1`, working `csops` entitlements, Keychain persistence, swipe-away persistence, and reboot persistence under `var_apfs=1`.
+- **SSH Deploy Script**: Adds `./deploy-hakios.sh` for building and installing over SSH on a Pixel 8.
 
 ---
 
@@ -28,46 +44,52 @@
 
 ## Requirements
 
+### HAKIOS-Pixel8
+
+- **HAKIOS-Pixel8** running `iOS 26.6.2` (`23G90`, `iPhone16,1`) with rootless `/var/jb` and `var_apfs=1` (for persistent `/private/var` and `/private/var/Keychains`).
+- [ElleKit](https://github.com/owngoal-dev/ellekit) `>= 1.2` installed via **Sileo**.
+- Internet access on the device (the first iCloud sign-in downloads ~55 MB from Apple's official CDN once to initialize on-device qualification and caches it locally).
+
+### iDroid
+
 - **iDroid** running `iOS 27.2.1` (`24B156`, `iPhone14,7`) on an arm64 Android device, version `0.13.0` or later (or beta `0.12.0-408`+). Earlier versions used Sileo and an environment that current iDroid no longer starts; see [After an iDroid update](https://iauth.cc/troubleshooting/#after-update).
 - In iDroid's settings on the Android side (long-press the iDroid icon → **Settings** → **Device** → **Package environment**), a bootstrap installed with **Install Bootstrap…** and **Enable tweak injection** turned on. Without tweak injection the package installs but iOS never loads its hooks.
 - [ElleKit](https://github.com/owngoal-dev/ellekit), which loads the hooks. `https://iauth.cc/` indexes the official upstream ElleKit builds (from `https://apt.owngoal.dev` for RootHide and `https://ellekit.space` for Rootless), so adding `https://iauth.cc/` in Irisin installs both together. If installing a `.deb` manually without the repo, add `https://apt.owngoal.dev` (RootHide) or `https://ellekit.space` (Rootless) in Irisin and install ElleKit first.
-- Internet access on the device (the first iCloud sign-in downloads ~55 MB from Apple's official CDN once to initialize on-device qualification and caches it locally).
+- Internet access on the device.
 
 ---
 
 ## Installation
 
-### Option 1: Install via Irisin (Recommended)
+### Option 1: HAKIOS-Pixel8 Release `.deb` (Recommended for Pixel 8)
+
+1. Ensure **ElleKit (`>= 1.2`)** is installed in **Sileo**.
+2. Download `dev.idroid.ext.appleauth_<version>_iphoneos-arm64.deb` (pre-built with `pacstrip`) from [this fork's GitHub Releases](https://github.com/BLightAdee/iauth/releases).
+3. Install it in **Sileo** or as root via `dpkg -i` (`DEBIAN/postinst` registers `/var/jb/usr/libexec/hakios-iauth-boot.sh` in `/var/jb/prep.sh` and starts the daemons).
+4. **Reboot** (or restart target auth/store daemons) so `AuthCompat.dylib` loads into system processes.
+
+### Option 2: iDroid via Irisin or Upstream Releases
 
 1. Open **Irisin** inside iDroid → **Repositories** → **`+`** and add:
    ```text
    https://iauth.cc/
    ```
-   *(Or open that URL in Safari and tap **Add to Irisin**.)*
+   *(Or download the `.deb` for your bootstrap from [upstream `tiann/iauth` Releases](https://github.com/tiann/iauth/releases) — `iphoneos-arm64e.deb` for RootHide, `iphoneos-arm64.deb` for Rootless — and open it in Irisin or `dpkg -i` after installing ElleKit.)*
 2. Search for **iDroid Apple Auth** (`dev.idroid.ext.appleauth`) and tap **Install**, then **Execute** in the queue.
 3. **Restart iDroid** (iDroid settings → **Shut down all instances**, then open it again) so the background services and compatibility hooks start cleanly.
 
-### Option 2: Install a `.deb` Package Manually
+### Option 3: Build from Source & Deploy
 
-1. Download the latest package for your bootstrap from [GitHub Releases](https://github.com/tiann/iauth/releases) (or build it from source—see Option 3):
-
-   | Bootstrap | Package |
-   | --- | --- |
-   | RootHide | `dev.idroid.ext.appleauth_<version>_iphoneos-arm64e.deb` |
-   | Rootless | `dev.idroid.ext.appleauth_<version>_iphoneos-arm64.deb` |
-2. Open it in **Irisin** inside iDroid, or run `dpkg -i` as root after installing ElleKit.
-3. **Restart iDroid**.
-
-### Option 3: Build from Source & Deploy via `adb`
-
-Requires macOS with Xcode iOS SDK, `cmake`, `git`, `curl`, `python3`, and `adb`:
+Requires macOS with Xcode iOS SDK, `cmake`, `git`, `curl`, `python3` (plus `adb` for iDroid or `pacstrip` + SSH for HAKIOS-Pixel8):
 
 ```sh
+# HAKIOS-Pixel8: compile pacstrip from HAKIOS-Pixel8/hakios/arch/arm64/tools/pacstrip.c, then:
+PACSTRIP=/path/to/pacstrip HAKIOS_HOST=<pixel8-ip> ./deploy-hakios.sh --build --restart-daemons
+
 # Build both .deb packages (automatically fetches verified dependencies)
 ./build.sh
 
-# Build and deploy the matching one to a connected Android device running iDroid
-# (ElleKit must already be installed there)
+# iDroid: build and deploy via adb (ElleKit must already be installed)
 ANDROID_SERIAL=<device-serial> ./deploy.sh --build
 ```
 
@@ -103,7 +125,7 @@ App Store IPAs are FairPlay-encrypted (`cryptid=1`) even when Apple delivers the
    - You can also browse local directories (**我的 iPhone** / **iAuth 文稿** / **iDroid 共享目录** / **下载** / **越狱环境临时目录**), use **手动输入文件路径…**, or tap a `.fpauth` file directly in **Files** and open it in **iAuth**.
    - Confirm the status card shows **授权已导入**. Use **清除授权** to remove the imported authorization at any time.
    - CLI fallback (inside a guest shell): `idroid-fairplayd import /path/to/authorization.fpauth --replace`, then confirm `idroid-fairplayd status` reports `available=yes`.
-4. Download or reinstall the app from the **App Store**. `AuthCompat.dylib` asks `idroid-fairplayd` to download the CDN IPA, inject store `SC_Info/*.sinf` when absent, and decrypt encrypted Mach-O pages offline, then points `appstored` at the decrypted local IPA while `AuthCompat.dylib` in `installd` verifies only those freshly decrypted executable SHA-256 digests (preserving original Apple entitlements). Any encrypted app installed before importing an authorization must be reinstalled.
+4. Download or reinstall the app from the **App Store**. `AuthCompat.dylib` asks `idroid-fairplayd` to download the CDN IPA, inject store `SC_Info/*.sinf` when absent, decrypt encrypted Mach-O pages offline, and refresh mismatched main `CodeDirectory` code-slot hashes in place (preserving original Apple entitlements and `CS_VALID`), then points `appstored` at the decrypted local IPA while `AuthCompat.dylib` in `installd` verifies only those freshly decrypted executable SHA-256 digests. Any encrypted app installed before importing an authorization—or before upgrading to `v0.7.0-hakios2`—must be deleted and reinstalled so it gets valid `CodeDirectory` hashes for persistent storage.
 
 Both files are account-level secrets. Do not share them. Use **清除授权** in the app (or `idroid-fairplayd erase`) when finished. The package contains neither. Decryption happens entirely offline: no Mac or iPhone is needed after the one-time export. See [docs/compatibility.md](docs/compatibility.md#5-offline-fairplay-decryption-opt-in-user-imported-authorization) for the mechanism and limits.
 

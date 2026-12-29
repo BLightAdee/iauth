@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+    tags-ignore:
+      - "*-hakios*"
   workflow_dispatch:
     inputs:
       publish_release:
